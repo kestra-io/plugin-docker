@@ -167,16 +167,16 @@ The `io.kestra.plugin.docker.model` subpackage manages AI models through the Doc
 
 ## Docker Sandboxes
 
-`io.kestra.plugin.docker.sandbox.Run` runs a command or AI coding agent inside an isolated KVM microVM using the [Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/) CLI.
+`io.kestra.plugin.docker.sandbox.Run` runs a command or AI coding agent inside an isolated KVM microVM using the [Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/) CLI. Unlike `io.kestra.plugin.docker.cli.Agent`, which runs inside a regular Docker container sharing the host kernel, `sandbox.Run` runs workloads inside a dedicated KVM microVM with per-sandbox `--deny-network` rules and host-proxied credentials (suited to self-hosted Linux workers with `/dev/kvm`; `cli.Agent` remains the default elsewhere).
 
 ### Host and runner requirements
 
 `taskRunner` is left user-configured. The execution environment must provide `/dev/kvm` and the `sbx` binary:
 
 - **Process runner (`io.kestra.plugin.core.runner.Process`):** Run directly on a Linux worker host with `/dev/kvm` access (`kvm` group or root) and `docker-sbx` installed.
-- **Docker runner (`io.kestra.plugin.scripts.runner.docker.Docker`):** Use `privileged: true` with a custom `containerImage` that includes `sbx` (and `user: root` if required for `/dev/kvm`). Persist the `sbx` state directory on a volume when using containers (enable `volume-enabled: true` in the Docker task runner plugin configuration if you pass `volumes:`); the first sandbox run on a fresh host or unpersisted container pulls the agent image, which typically takes 20–90 seconds.
+- **Docker runner (`io.kestra.plugin.scripts.runner.docker.Docker`):** Use `privileged: true` with a custom `containerImage` that includes `sbx` (and `user: root` if required for `/dev/kvm`). Persist the `sbx` state/cache directories (`~/.local/state`, `~/.config/com.docker.sandboxes`, `~/.cache`) on a volume when using containers (enable `volume-enabled: true` in the Docker task runner plugin configuration if you pass `volumes:`); the first sandbox run on a fresh host or unpersisted container pulls the agent image, which typically takes 20–90 seconds.
 
-Initialize the host policy and registry login once on the host (`sbx policy init balanced` and `sbx login`) rather than per task execution; `sbx policy init` fails if a global policy already exists.
+Initialize the host policy and registry login once on the host (`sbx policy init balanced` and `sbx login`, or headlessly via `echo "$PAT" | sbx login --username <user> --password-stdin`—`docker login` alone does not authenticate `sbx`) rather than per task execution; `sbx policy init` fails if a global policy already exists.
 
 ### Execution lifecycle and secrets
 
