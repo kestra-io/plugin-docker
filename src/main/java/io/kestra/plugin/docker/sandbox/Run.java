@@ -182,6 +182,7 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
         title = "CPU count",
         description = """
             Number of CPUs allocated to the microVM (`--cpus`). Minimum: 1.
+            When omitted, `sbx` uses all host CPUs (at most 16 on Linux arm64).
             """
     )
     @PluginProperty(group = "execution")
@@ -191,6 +192,7 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
         title = "Memory limit",
         description = """
             Memory limit passed to `sbx create -m` (e.g., `512m`, `2g`). Minimum 512 MiB.
+            When omitted, `sbx` uses 50% of host memory, clamped between 512 MiB and 32 GiB.
             """
     )
     @PluginProperty(group = "execution")
@@ -265,6 +267,7 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
             .withBeforeCommandsWithOptions(true)
             .withCommands(Property.ofValue(List.of(plan.script())));
 
+        // Explicit wildcard type: `var` infers TaskRunner<TaskRunnerDetailResult>, which cannot be tested with instanceof Docker.
         TaskRunner<?> runner = commands.getTaskRunner();
         var rContainerImage = runContext.render(this.containerImage).as(String.class).orElse("");
         if (runner instanceof Docker && rContainerImage.isBlank()) {
