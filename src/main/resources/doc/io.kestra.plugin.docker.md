@@ -164,3 +164,28 @@ Nonzero CLI exits fail the task through the execution framework. Kestra's normal
 The `io.kestra.plugin.docker.model` subpackage manages AI models through the Docker Model Runner (DMR) REST API, rather than through the Docker daemon. `host` on these tasks is a completely different setting from `AbstractDocker.host` above: it is DMR's own REST endpoint (defaults to `http://localhost:12434`), not a Docker daemon socket or TCP address, and it has no equivalent authentication mechanism, and DMR does not require credentials.
 
 `List` fetches the models locally available on the DMR instance, including their content digest, tags, creation time, and configuration (format, quantization, parameter count, architecture, size). `Pull` downloads a model from a registry, e.g. `ai/smollm2`, streaming progress as it goes. `Delete` removes a locally available model; the model identifier is split into a namespace and a name (`ai/smollm2` → namespace `ai`, name `smollm2`; a bare name like `smollm2` defaults to namespace `ai`).
+
+## Docker Sandboxes
+
+`io.kestra.plugin.docker.sandbox.Run` runs a command or AI coding agent inside an isolated KVM microVM using the [Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/) CLI. Unlike `io.kestra.plugin.docker.cli.Agent`, which runs inside a regular Docker container sharing the host kernel, `sandbox.Run` runs workloads inside a dedicated KVM microVM with per-sandbox `--deny-network` rules and host-proxied credentials (suited to self-hosted Linux workers with `/dev/kvm`; `cli.Agent` remains the default elsewhere).
+
+### Host and runner requirements
+
+`taskRunner` is left user-configured. The execution environment must provide `/dev/kvm` and the `sbx` binary:
+
+- **Process runner (`io.kestra.plugin.core.runner.Process`):** Run directly on a Linux worker host with `/dev/kvm` access (`kvm` group or root) and `docker-sbx` installed.
+- **Docker runner (`io.kestra.plugin.scripts.runner.docker.Docker`):** Use `privileged: true` with a custom `containerImage` that includes `sbx` (and `user: root` if required for `/dev/kvm`). Persist the `sbx` state/cache directories (`~/.local/state`, `~/.config/com.docker.sandboxes`, `~/.cache`) on a volume when using containers (enable `volume-enabled: true` in the Docker task runner plugin configuration if you pass `volumes:`); the first sandbox run on a fresh host or unpersisted container pulls the agent image, which typically takes 20–90 seconds.
+
+Initialize the host policy and registry login once on the host (`sbx policy init balanced` and `sbx login`, or headlessly via `echo "$PAT" | sbx login --username <user> --password-stdin`—`docker login` alone does not authenticate `sbx`) rather than per task execution; `sbx policy init` fails if a global policy already exists.
+
+### Execution lifecycle and secrets
+
+Every run appends a unique suffix to the sandbox name, so cleanup never touches another execution's sandbox or secrets. The final name is logged and returned as the `sandboxName` output variable.
+
+The task executes `sbx create --no-progress` followed by `sbx exec --no-progress <name> -- <command...>` rather than `sbx run`, so the microVM preserves real command exit codes and separates `stdout`/`stderr` cleanly without TTY noise. Unless `keepSandbox: true`, an `EXIT`/`INT`/`TERM` trap runs `sbx --no-input rm --force <name>` (and deletes sandbox-scoped secrets) so normal exits, errors, and catchable termination signals do not leak microVMs or secrets (uncatchable `SIGKILL` cannot run traps). Note that `sbx` writes informational notices (such as kit resolution) to `stderr`, which Kestra logs at `ERROR` level; they do not change the task state, which follows the command exit code. `outputFiles` always resolves relative to the task working directory rather than a nested `workspace` subpath.
+
+Service credentials configured via `secrets` are passed through environment variables and piped over `stdin` into `sbx secret set <service> --sandbox <name> --force` rather than CLI arguments, scoping them to that sandbox and automatically removing them on `sbx rm --force`. Use `denyNetwork` to pass per-sandbox `--deny-network` rules at creation time.
+
+Secrets are also present as environment variables of the task process until the script unsets them (right after each `sbx secret set`), so avoid `beforeCommands` that print the environment. When the host has no OS keychain, such as a headless worker, `sbx` stores scoped secrets on disk until the cleanup trap removes them; a hard-killed task (`SIGKILL`) can therefore leave one behind. Remove it with `sbx secret rm <service> --sandbox <name> -f`.
+
+With the Docker runner, secret values are part of the container environment configuration, so anyone with Docker daemon access can read them via `docker inspect` while the container exists. A `privileged: true` container is also root-equivalent on the worker host. When using secrets, prefer the Process runner on a dedicated KVM worker.

@@ -74,6 +74,12 @@ tasks:
 
 See the [Docker plugin how-to](src/main/resources/doc/io.kestra.plugin.docker.md#docker-agent) for configuration sources, the Docker runner requirements, more examples, and output behavior.
 
+## Run a Docker Sandbox microVM
+
+Use `io.kestra.plugin.docker.sandbox.Run` to run a command or coding agent inside an isolated KVM microVM via `sbx create`, `sbx exec`, and `sbx rm --force`. Configure `taskRunner` explicitly (`Process` on a Linux host with `/dev/kvm` and `sbx`, or `Docker` with `privileged: true` and an image containing `sbx`), perform one-time host setup (`sbx policy init` and `sbx login`), and persist the `sbx` state directory on a volume to avoid 20–90s cold agent image pulls.
+
+See the [Docker plugin how-to](src/main/resources/doc/io.kestra.plugin.docker.md#docker-sandboxes) for runner setup, per-sandbox network policies, and secret handling.
+
 ## Documentation
 * Full documentation can be found under: [kestra.io/docs](https://kestra.io/docs)
 * Documentation for developing a plugin is included in the [Plugin Developer Guide](https://kestra.io/docs/plugin-developer-guide/)

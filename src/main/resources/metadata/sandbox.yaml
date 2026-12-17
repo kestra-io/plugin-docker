@@ -1,0 +1,8 @@
+group: io.kestra.plugin.docker.sandbox
+name: "sandbox"
+title: "Docker Sandboxes"
+description: "Tasks for running AI coding agents and commands inside isolated KVM microVMs via Docker Sandboxes (`sbx`)."
+body: "Executes headless `sbx create`, `sbx exec`, and `sbx rm --force` flows through a user-configured `taskRunner` (`Process` on a Linux KVM host or `Docker` with `privileged: true` and `sbx` installed). Requires `/dev/kvm`, the `sbx` CLI, and one-time host setup (`sbx policy init` and `sbx login`)."
+videos: []
+createdBy: "Kestra Core Team"
+managedBy: "Kestra Core Team"
