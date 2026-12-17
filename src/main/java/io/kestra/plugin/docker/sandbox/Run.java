@@ -26,6 +26,7 @@ import io.kestra.core.runners.RunContext;
 import io.kestra.plugin.scripts.exec.AbstractExecScript;
 import io.kestra.plugin.scripts.exec.scripts.models.ScriptOutput;
 import io.kestra.plugin.scripts.exec.scripts.runners.CommandsWrapper;
+import io.kestra.plugin.scripts.runner.docker.Docker;
 
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.NotNull;
@@ -49,7 +50,8 @@ import lombok.extern.slf4j.Slf4j;
     description = """
         Creates an isolated KVM microVM via Docker Sandboxes (`sbx create`), runs a command inside it (`sbx exec`), and removes the sandbox on exit (`sbx rm --force`).
         Requires a Linux host with `/dev/kvm` and the `sbx` CLI installed: configure `taskRunner` either as `io.kestra.plugin.core.runner.Process` on a KVM host or as `io.kestra.plugin.scripts.runner.docker.Docker` with `privileged: true` and a custom `containerImage` containing `sbx`.
-        One-time host setup (`sbx policy init` and `sbx login`) must be performed outside task execution; the first sandbox run on a fresh host or unpersisted container pulls the agent image (20-90s), so persist the `sbx` state directory on a volume when using containers.
+        With the Docker runner, secrets are part of the container configuration and visible to anyone with Docker daemon access (`docker inspect`) while the container exists, and `privileged: true` is root-equivalent on the worker, so prefer the Process runner on a dedicated KVM worker when using secrets.
+        One-time host setup (`sbx policy init` and `sbx login`) must be performed outside task execution; the first sandbox run on a fresh host or unpersisted container pulls the agent image (20-90s), so persist the `sbx` state directories on a volume when using containers.
         """
 )
 @Plugin(
@@ -78,7 +80,7 @@ import lombok.extern.slf4j.Slf4j;
                 """
         ),
         @Example(
-            title = "Run an AI coding agent in a microVM via privileged Docker runner with secrets",
+            title = "Run an AI coding agent in a microVM with secrets and input files",
             full = true,
             code = """
                 id: sbx_agent_example
@@ -88,9 +90,7 @@ import lombok.extern.slf4j.Slf4j;
                   - id: run_agent
                     type: io.kestra.plugin.docker.sandbox.Run
                     taskRunner:
-                      type: io.kestra.plugin.scripts.runner.docker.Docker
-                      privileged: true
-                    containerImage: company/kestra-sbx:latest
+                      type: io.kestra.plugin.core.runner.Process
                     agent: opencode
                     cpus: 2
                     memory: 2g
@@ -98,10 +98,14 @@ import lombok.extern.slf4j.Slf4j;
                       - 169.254.169.254/32
                     secrets:
                       openai: "{{ secret('OPENAI_API_KEY') }}"
+                    inputFiles:
+                      README.md: |
+                        # Demo project
+                        This file has a smal typo.
                     command:
                       - opencode
                       - run
-                      - "Check the repository README for typos."
+                      - "Check README.md for typos."
                 """
         )
     }
@@ -110,6 +114,7 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
     private static final Pattern SANDBOX_NAME_PATTERN = Pattern.compile(
         "^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*$"
     );
+    private static final int MAX_NAME_PREFIX_LENGTH = 50;
     private static final Set<String> RESERVED_NAMES = Set.of(
         "default", "con", "prn", "aux", "nul",
         "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
@@ -118,14 +123,18 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
 
     @Schema(
         title = "Container image",
-        description = "Container image used when executing with the Docker task runner; must include the `sbx` CLI."
+        description = """
+            Container image used when executing with the Docker task runner; must include the `sbx` CLI.
+            """
     )
     @PluginProperty(group = "execution")
     protected Property<String> containerImage;
 
     @Schema(
         title = "Sandbox agent or kit reference",
-        description = "Built-in agent or kit name (such as `claude`, `codex`, `copilot`, `cursor`, `devin`, `docker-agent`, `droid`, `kiro`, `opencode`, `shell`) or sandbox kit reference. Must not start with `-`."
+        description = """
+            Built-in agent or kit name (such as `claude`, `codex`, `copilot`, `cursor`, `devin`, `docker-agent`, `droid`, `kiro`, `opencode`, `shell`) or sandbox kit reference. Must not start with `-`.
+            """
     )
     @NotNull
     @PluginProperty(group = "main")
@@ -133,7 +142,9 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
 
     @Schema(
         title = "Command to execute",
-        description = "Command and initial arguments passed to `sbx exec <sandbox> -- <command...>`, preserving the real command exit code."
+        description = """
+            Command and initial arguments passed to `sbx exec <sandbox> -- <command...>`, preserving the real command exit code.
+            """
     )
     @NotNull
     @PluginProperty(group = "main")
@@ -141,14 +152,18 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
 
     @Schema(
         title = "Additional arguments",
-        description = "Optional extra arguments appended after `command` inside `sbx exec`."
+        description = """
+            Optional extra arguments appended after `command` inside `sbx exec`.
+            """
     )
     @PluginProperty(group = "main")
     private Property<List<String>> arguments;
 
     @Schema(
         title = "Sandbox name",
-        description = "Optional sandbox name (2-63 ASCII letters, numbers, hyphens, or periods; `default` and Windows device names are reserved). Auto-generated uniquely per execution when omitted."
+        description = """
+            Optional sandbox name prefix (2-63 ASCII letters, numbers, hyphens, or periods; `default` and Windows device names are reserved). A unique suffix is added on every run after truncating the prefix to 50 characters. The final name is logged and returned in `outputs.<taskId>.vars.sandboxName`.
+            """
     )
     @PluginProperty(group = "advanced")
     private Property<String> name;
@@ -165,28 +180,36 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
 
     @Schema(
         title = "CPU count",
-        description = "Number of CPUs allocated to the microVM (`--cpus`). Minimum: 1."
+        description = """
+            Number of CPUs allocated to the microVM (`--cpus`). Minimum: 1.
+            """
     )
     @PluginProperty(group = "execution")
     private Property<Integer> cpus;
 
     @Schema(
         title = "Memory limit",
-        description = "Memory limit passed to `sbx create -m` (e.g., `512m`, `2g`). Minimum 512 MiB."
+        description = """
+            Memory limit passed to `sbx create -m` (e.g., `512m`, `2g`). Minimum 512 MiB.
+            """
     )
     @PluginProperty(group = "execution")
     private Property<String> memory;
 
     @Schema(
         title = "Denied network patterns",
-        description = "Hostnames or CIDRs passed via `--deny-network` at sandbox creation time to narrow outbound egress for this sandbox only."
+        description = """
+            Hostnames or CIDRs passed via `--deny-network` at sandbox creation time to narrow outbound egress for this sandbox only.
+            """
     )
     @PluginProperty(group = "connection")
     private Property<List<String>> denyNetwork;
 
     @Schema(
         title = "Sandbox service secrets",
-        description = "Map of `sbx` service names (e.g., `openai`, `anthropic`, `github`) to secret values, scoped to this sandbox via `sbx secret set --sandbox <name> --force` over stdin."
+        description = """
+            Map of `sbx` service names (e.g., `openai`, `anthropic`, `github`) to secret values, scoped to this sandbox via `sbx secret set --sandbox <name> --force` over stdin.
+            """
     )
     @PluginProperty(secret = true, group = "connection")
     @ToString.Exclude
@@ -196,7 +219,9 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
     @Builder.Default
     @Schema(
         title = "Keep sandbox after execution",
-        description = "When `false` (default), registers an `EXIT`/`INT`/`TERM` trap running `sbx rm --force` so normal exits, errors, and catchable termination signals do not leak VMs (uncatchable `SIGKILL` cannot run traps). Set `true` only with unique names.",
+        description = """
+            When `false` (default), registers an `EXIT`/`INT`/`TERM` trap running `sbx rm --force` so normal exits, errors, and catchable termination signals do not leak VMs (uncatchable `SIGKILL` cannot run traps). Remove a kept sandbox with `sbx rm --force <sandboxName>`.
+            """,
         defaultValue = "false"
     )
     @PluginProperty(group = "advanced")
@@ -240,6 +265,15 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
             .withBeforeCommandsWithOptions(true)
             .withCommands(Property.ofValue(List.of(plan.script())));
 
+        TaskRunner<?> runner = commands.getTaskRunner();
+        var rContainerImage = runContext.render(this.containerImage).as(String.class).orElse("");
+        if (runner instanceof Docker && rContainerImage.isBlank()) {
+            throw new IllegalArgumentException(
+                "The Docker task runner needs 'containerImage' set to an image with 'sbx', and 'privileged: true' on the runner. On a KVM host, use 'io.kestra.plugin.core.runner.Process' instead."
+            );
+        }
+        runContext.logger().info("Sandbox name: {}", plan.sandboxName());
+
         if (!plan.secretEnv().isEmpty()) {
             commands = commands.withEnv(mergeEnv(runContext, plan.secretEnv()));
         }
@@ -266,31 +300,31 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
         var rSecrets = renderSecrets(runContext);
         var rKeepSandbox = shouldKeepSandbox(runContext);
 
-        var rendered = SandboxScript.build(
+        var script = SandboxScript.build(
             new SandboxScript.Spec(
                 rName, rAgent, rWorkspace, rCpus, rMemory, rDenyNetwork, rSecrets, rCommand, rKeepSandbox
             )
         );
-        return new ExecutionPlan(rendered.script(), rendered.secretEnv(), rName);
+        return new ExecutionPlan(script.script(), script.secretEnv(), rName);
     }
 
     String resolveSandboxName(RunContext runContext) throws IllegalVariableEvaluationException {
         if (this.name == null) {
             return generateSandboxName();
         }
-        var rendered = runContext.render(this.name).as(String.class).map(String::strip).orElse("");
-        return rendered.isEmpty() ? generateSandboxName() : validateSandboxName(rendered);
+        var rName = runContext.render(this.name).as(String.class).map(String::strip).orElse("");
+        return rName.isEmpty() ? generateSandboxName() : scopeToRun(validateSandboxName(rName));
     }
 
     String resolveWorkspaceSubpath(RunContext runContext) throws IllegalVariableEvaluationException {
         if (this.workspace == null) {
             return ".";
         }
-        var rendered = runContext.render(this.workspace).as(String.class).map(String::strip).orElse("");
-        if (rendered.isEmpty()) {
+        var rWorkspace = runContext.render(this.workspace).as(String.class).map(String::strip).orElse("");
+        if (rWorkspace.isEmpty()) {
             return ".";
         }
-        var candidate = Path.of(rendered);
+        var candidate = Path.of(rWorkspace);
         if (candidate.isAbsolute()) {
             throw new IllegalArgumentException("The 'workspace' property must be a relative path inside the task working directory, for example 'repo'.");
         }
@@ -324,12 +358,21 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
         return candidate;
     }
 
+    // A per-run suffix guarantees cleanup never touches another execution's sandbox or secrets.
+    private static String scopeToRun(String name) {
+        var prefix = name.substring(0, Math.min(name.length(), MAX_NAME_PREFIX_LENGTH));
+        while (prefix.endsWith("-") || prefix.endsWith(".")) {
+            prefix = prefix.substring(0, prefix.length() - 1);
+        }
+        return prefix + "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+    }
+
     private static String generateSandboxName() {
         return "kestra-" + UUID.randomUUID();
     }
 
     private String renderAgent(RunContext runContext) throws IllegalVariableEvaluationException {
-        var rendered = runContext.render(this.agent).as(String.class)
+        var rAgent = runContext.render(this.agent).as(String.class)
             .map(String::strip)
             .filter(value -> !value.isBlank())
             .orElseThrow(
@@ -338,10 +381,10 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
                 )
             );
         // A leading '-' would be parsed by sbx as a flag instead of the agent name.
-        if (rendered.startsWith("-")) {
+        if (rAgent.startsWith("-")) {
             throw new IllegalArgumentException("The 'agent' property must not start with '-'. Set an agent name such as 'shell'.");
         }
-        return rendered;
+        return rAgent;
     }
 
     private List<String> renderCommand(RunContext runContext) throws IllegalVariableEvaluationException {
@@ -379,27 +422,34 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
         if (this.memory == null) {
             return null;
         }
-        var rMemory = runContext.render(this.memory).as(String.class).orElse(null);
+        var rMemory = runContext.render(this.memory).as(String.class).map(String::strip).orElse(null);
         if (rMemory != null && rMemory.isBlank()) {
             throw new IllegalArgumentException("The 'memory' property must not be blank when set. Use a value such as '512m' or '2g'.");
         }
-        return rMemory == null ? null : rMemory.strip();
+        if (rMemory != null && rMemory.startsWith("-")) {
+            throw new IllegalArgumentException("The 'memory' property must not start with '-'. Use a value such as '512m' or '2g'.");
+        }
+        return rMemory;
     }
 
     private List<String> renderDenyNetwork(RunContext runContext) throws IllegalVariableEvaluationException {
         if (this.denyNetwork == null) {
             return List.of();
         }
-        var rendered = runContext.render(this.denyNetwork).asList(String.class);
-        if (rendered == null) {
+        var rDenyNetwork = runContext.render(this.denyNetwork).asList(String.class);
+        if (rDenyNetwork == null) {
             return List.of();
         }
-        var patterns = new ArrayList<String>(rendered.size());
-        for (var pattern : rendered) {
+        var patterns = new ArrayList<String>(rDenyNetwork.size());
+        for (var pattern : rDenyNetwork) {
             if (pattern == null || pattern.isBlank()) {
                 throw new IllegalArgumentException("Entries of the 'denyNetwork' property must not be blank. Use a hostname or CIDR such as '10.0.0.0/8'.");
             }
-            patterns.add(pattern.strip());
+            var trimmed = pattern.strip();
+            if (trimmed.startsWith("-")) {
+                throw new IllegalArgumentException("Entries of the 'denyNetwork' property must not start with '-'. Use a hostname or CIDR such as '10.0.0.0/8'.");
+            }
+            patterns.add(trimmed);
         }
         return patterns;
     }
@@ -408,25 +458,29 @@ public class Run extends AbstractExecScript implements RunnableTask<ScriptOutput
         if (this.secrets == null) {
             return Map.of();
         }
-        var rendered = runContext.render(this.secrets).asMap(String.class, String.class);
-        if (rendered == null) {
+        var rSecrets = runContext.render(this.secrets).asMap(String.class, String.class);
+        if (rSecrets == null) {
             return Map.of();
         }
         var sorted = new TreeMap<String, String>();
-        for (var entry : rendered.entrySet()) {
+        for (var entry : rSecrets.entrySet()) {
             var service = entry.getKey();
             var value = entry.getValue();
             if (service == null || service.isBlank()) {
                 throw new IllegalArgumentException("Each key of the 'secrets' property must be a non-blank sbx service name such as 'openai' or 'anthropic'.");
             }
+            var trimmedService = service.strip();
+            if (trimmedService.startsWith("-")) {
+                throw new IllegalArgumentException("Keys of the 'secrets' property must not start with '-'. Use a service name such as 'openai'.");
+            }
             if (value == null || value.isBlank()) {
                 throw new IllegalArgumentException(
-                    "The secret value for service '%s' must not be blank. Check that the secret it references is defined.".formatted(service)
+                    "The secret value for service '%s' must not be blank. Check that the secret it references is defined.".formatted(trimmedService)
                 );
             }
-            if (sorted.put(service.strip(), value) != null) {
+            if (sorted.put(trimmedService, value) != null) {
                 throw new IllegalArgumentException(
-                    "The service '%s' appears more than once in the 'secrets' property. Keep a single entry per service.".formatted(service.strip())
+                    "The service '%s' appears more than once in the 'secrets' property. Keep a single entry per service.".formatted(trimmedService)
                 );
             }
         }

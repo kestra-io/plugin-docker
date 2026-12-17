@@ -110,15 +110,16 @@ class RunIT {
 
         try {
             var output = task.run(runContext);
+            var actualName = (String) output.getVars().get("sandboxName");
 
             assertThat(output.getExitCode(), is(0));
-            assertThat(sandboxExists(sandboxName), is(true));
-            assertThat(secretScopedTo(sandboxName), is(true));
+            assertThat(sandboxExists(actualName), is(true));
+            assertThat(secretScopedTo(actualName), is(true));
 
-            sbx("rm", "--force", sandboxName);
+            sbx("rm", "--force", actualName);
 
-            assertThat(sandboxExists(sandboxName), is(false));
-            assertThat(secretScopedTo(sandboxName), is(false));
+            assertThat(sandboxExists(actualName), is(false));
+            assertThat(secretScopedTo(actualName), is(false));
         } finally {
             cleanUp(sandboxName);
         }
@@ -160,7 +161,7 @@ class RunIT {
     }
 
     private static boolean sandboxExists(String sandboxName) throws Exception {
-        return sbx("ls", "-q").lines().map(String::strip).anyMatch(sandboxName::equals);
+        return sbx("ls", "-q").lines().map(String::strip).anyMatch(name -> name.startsWith(sandboxName));
     }
 
     private static boolean secretScopedTo(String sandboxName) throws Exception {
@@ -177,8 +178,11 @@ class RunIT {
 
     private static void cleanUp(String sandboxName) {
         try {
-            sbx("rm", "--force", sandboxName);
-            sbx("secret", "rm", SECRET_SERVICE, "--sandbox", sandboxName, "-f");
+            var names = sbx("ls", "-q").lines().map(String::strip).filter(name -> name.startsWith(sandboxName)).toList();
+            for (var name : names) {
+                sbx("rm", "--force", name);
+                sbx("secret", "rm", SECRET_SERVICE, "--sandbox", name, "-f");
+            }
         } catch (Exception ignored) {
             // Best-effort cleanup must not mask the test result.
         }

@@ -180,8 +180,12 @@ Initialize the host policy and registry login once on the host (`sbx policy init
 
 ### Execution lifecycle and secrets
 
+Every run appends a unique suffix to the sandbox name, so cleanup never touches another execution's sandbox or secrets. The final name is logged and returned as the `sandboxName` output variable.
+
 The task executes `sbx create --no-progress` followed by `sbx exec --no-progress <name> -- <command...>` rather than `sbx run`, so the microVM preserves real command exit codes and separates `stdout`/`stderr` cleanly without TTY noise. Unless `keepSandbox: true`, an `EXIT`/`INT`/`TERM` trap runs `sbx --no-input rm --force <name>` (and deletes sandbox-scoped secrets) so normal exits, errors, and catchable termination signals do not leak microVMs or secrets (uncatchable `SIGKILL` cannot run traps). Note that `sbx` writes informational notices (such as kit resolution) to `stderr`, which Kestra logs at `ERROR` level; they do not change the task state, which follows the command exit code. `outputFiles` always resolves relative to the task working directory rather than a nested `workspace` subpath.
 
 Service credentials configured via `secrets` are passed through environment variables and piped over `stdin` into `sbx secret set <service> --sandbox <name> --force` rather than CLI arguments, scoping them to that sandbox and automatically removing them on `sbx rm --force`. Use `denyNetwork` to pass per-sandbox `--deny-network` rules at creation time.
 
 Secrets are also present as environment variables of the task process until the script unsets them (right after each `sbx secret set`), so avoid `beforeCommands` that print the environment. When the host has no OS keychain, such as a headless worker, `sbx` stores scoped secrets on disk until the cleanup trap removes them; a hard-killed task (`SIGKILL`) can therefore leave one behind. Remove it with `sbx secret rm <service> --sandbox <name> -f`.
+
+With the Docker runner, secret values are part of the container environment configuration, so anyone with Docker daemon access can read them via `docker inspect` while the container exists. A `privileged: true` container is also root-equivalent on the worker host. When using secrets, prefer the Process runner on a dedicated KVM worker.

@@ -6,6 +6,7 @@ import java.util.stream.Collectors;
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.RunContext;
+import io.kestra.plugin.docker.ShellQuote;
 import io.kestra.plugin.scripts.exec.AbstractExecScript;
 import io.kestra.plugin.scripts.exec.scripts.runners.CommandsWrapper;
 
@@ -15,7 +16,8 @@ import io.kestra.plugin.scripts.exec.scripts.runners.CommandsWrapper;
  * a shell script, so the arguments are shell-quoted into a single command line executed by the task interpreter.
  */
 final class BeforeCommands {
-    private BeforeCommands() {}
+    private BeforeCommands() {
+    }
 
     static CommandsWrapper apply(AbstractExecScript task, RunContext runContext, CommandsWrapper commands, List<String> arguments)
         throws IllegalVariableEvaluationException {
@@ -24,15 +26,11 @@ final class BeforeCommands {
             return commands.withCommands(Property.ofValue(arguments));
         }
 
-        var commandLine = arguments.stream().map(BeforeCommands::quote).collect(Collectors.joining(" "));
+        var commandLine = arguments.stream().map(ShellQuote::quote).collect(Collectors.joining(" "));
         return commands
             .withInterpreter(task.getInterpreter())
             .withBeforeCommands(task.getBeforeCommands())
             .withBeforeCommandsWithOptions(true)
             .withCommands(Property.ofValue(List.of(commandLine)));
-    }
-
-    private static String quote(String argument) {
-        return "'" + argument.replace("'", "'\\''") + "'";
     }
 }

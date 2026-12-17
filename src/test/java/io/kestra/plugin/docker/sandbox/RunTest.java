@@ -38,6 +38,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -90,6 +91,17 @@ class RunTest {
     }
 
     @Test
+    void shouldGiveEachRunItsOwnNameWhenNameIsFixed() throws Exception {
+        var task = baseTask().name(Property.ofValue("a".repeat(63))).build();
+
+        var first = task.resolveSandboxName(contextFor(task));
+        var second = task.resolveSandboxName(contextFor(task));
+
+        assertThat(first, not(is(second)));
+        assertThat(Run.validateSandboxName(first), is(first));
+    }
+
+    @Test
     void shouldResolveWorkspaceWhenRelativeAndInsideWorkingDirectory() throws Exception {
         assertThat(resolveWorkspace(null), is("."));
         assertThat(resolveWorkspace("  "), is("."));
@@ -116,7 +128,7 @@ class RunTest {
 
         var plan = task.buildExecutionPlan(contextFor(task));
 
-        assertThat(plan.sandboxName(), is("sbx-unit-1"));
+        assertThat(plan.sandboxName(), startsWith("sbx-unit-1-"));
         assertThat(plan.script(), containsString(" -m '2g' --deny-network 'a.example.com' "));
         assertThat(plan.script(), containsString("-- 'echo' 'one' 'two' &"));
         assertThat(plan.script(), not(containsString("value-a")));
@@ -132,9 +144,12 @@ class RunTest {
             "blankCommand, command",
             "zeroCpus, cpus",
             "blankMemory, memory",
+            "flagMemory, memory",
             "blankDenyNetwork, denyNetwork",
+            "flagDenyNetwork, denyNetwork",
             "blankSecretValue, openai",
             "blankSecretName, secrets",
+            "flagSecretName, secrets",
             "duplicateSecret, more than once"
         }
     )
@@ -146,9 +161,12 @@ class RunTest {
             case "blankCommand" -> baseTask().command(Property.ofValue(List.of(" ")));
             case "zeroCpus" -> baseTask().cpus(Property.ofValue(0));
             case "blankMemory" -> baseTask().memory(Property.ofValue("  "));
+            case "flagMemory" -> baseTask().memory(Property.ofValue("-512m"));
             case "blankDenyNetwork" -> baseTask().denyNetwork(Property.ofValue(List.of("  ")));
+            case "flagDenyNetwork" -> baseTask().denyNetwork(Property.ofValue(List.of("--help")));
             case "blankSecretValue" -> baseTask().secrets(Property.ofValue(Map.of("openai", "  ")));
             case "blankSecretName" -> baseTask().secrets(Property.ofValue(Map.of(" ", "value")));
+            case "flagSecretName" -> baseTask().secrets(Property.ofValue(Map.of("--help", "value")));
             case "duplicateSecret" -> baseTask().secrets(Property.ofValue(Map.of("openai", "a", " openai", "b")));
             default -> throw new IllegalArgumentException("Unknown case " + invalidCase);
         };
@@ -179,17 +197,28 @@ class RunTest {
     }
 
     @Test
-    void shouldRemoveSandboxWhenCommandSucceeds(@TempDir Path tempDir) throws Exception {
+    void shouldExplainSetupWhenDockerRunnerHasNoImage() {
+        var task = baseTask().build();
+
+        var exception = assertThrows(IllegalArgumentException.class, () -> task.run(contextFor(task)));
+
+        assertThat(exception.getMessage(), containsString("containerImage"));
+    }
+
+    @Test
+    void shouldReturnSandboxNameAndRemoveSandboxWhenCommandSucceeds(@TempDir Path tempDir) throws Exception {
         var sbx = MockSbx.install(tempDir, "");
         var task = processTask(sbx).name(Property.ofValue("mock-sbx-ok")).build();
 
         var output = task.run(contextFor(task));
 
+        var sandboxName = (String) output.getVars().get("sandboxName");
         var trace = sbx.trace();
         assertThat(output.getExitCode(), is(0));
+        assertThat(sandboxName, startsWith("mock-sbx-ok-"));
         assertThat(trace, containsString("CALL:create:"));
         assertThat(trace, containsString("CALL:exec:"));
-        assertThat(trace, containsString("CALL:rm:--force mock-sbx-ok"));
+        assertThat(trace, containsString("CALL:rm:--force " + sandboxName));
         assertThat(trace, not(containsString("CALL:secret:")));
     }
 
@@ -225,9 +254,9 @@ class RunTest {
         var trace = sbx.trace();
         assertThat(((TaskException) exception.getCause()).getExitCode(), is(42));
         assertThat(Files.readAllLines(secretsFile), is(List.of("alpha=value-a", "zeta=value-z")));
-        assertThat(trace, containsString("CALL:rm:--force mock-sbx-42"));
-        assertThat(trace, containsString("CALL:secret:rm alpha --sandbox mock-sbx-42 -f"));
-        assertThat(trace, containsString("CALL:secret:rm zeta --sandbox mock-sbx-42 -f"));
+        assertThat(trace, containsString("CALL:rm:--force mock-sbx-42-"));
+        assertThat(trace, containsString("CALL:secret:rm alpha --sandbox mock-sbx-42-"));
+        assertThat(trace, containsString("CALL:secret:rm zeta --sandbox mock-sbx-42-"));
         var allLogs = String.join("\n", logs.stream().map(LogEntry::getMessage).toList());
         assertThat(allLogs, not(containsString("value-a")));
         assertThat(allLogs, not(containsString("value-z")));
@@ -246,7 +275,7 @@ class RunTest {
 
         var trace = sbx.trace();
         assertThat(output.getExitCode(), is(0));
-        assertThat(trace, containsString("CALL:secret:set openai --sandbox mock-kept --force"));
+        assertThat(trace, containsString("CALL:secret:set openai --sandbox mock-kept-"));
         assertThat(trace, containsString("CALL:exec:"));
         assertThat(trace, not(containsString("CALL:rm:")));
         assertThat(trace, not(containsString("CALL:secret:rm")));
@@ -264,10 +293,9 @@ class RunTest {
 
         task.run(contextFor(task));
 
-        assertThat(
-            Files.readAllLines(argsFile),
-            is(List.of("--no-progress", "mock-args", "--", "echo", "$(touch pwned)", "it's", "a b; rm -rf /"))
-        );
+        var args = Files.readAllLines(argsFile);
+        assertThat(args.get(1), startsWith("mock-args-"));
+        assertThat(args.subList(2, args.size()), is(List.of("--", "echo", "$(touch pwned)", "it's", "a b; rm -rf /")));
     }
 
     @Test
@@ -301,7 +329,7 @@ class RunTest {
 
         assertThrows(RunnableTaskException.class, () -> task.run(contextFor(task)));
 
-        assertThat(sbx.trace(), containsString("CALL:secret:rm openai --sandbox mock-fail-create -f"));
+        assertThat(sbx.trace(), containsString("CALL:secret:rm openai --sandbox mock-fail-create-"));
     }
 
     @Test
@@ -334,7 +362,7 @@ class RunTest {
             task.kill();
             future.cancel(true);
 
-            awaitTrace(sbx, "CALL:rm:--force mock-sbx-kill");
+            awaitTrace(sbx, "CALL:rm:--force mock-sbx-kill-");
             var elapsedSeconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - killStart);
             assertTrue(elapsedSeconds < 8, "Cancellation should trigger cleanup fast, took " + elapsedSeconds + "s");
         }
@@ -362,7 +390,7 @@ class RunTest {
             process.destroy();
 
             assertTrue(process.waitFor(8, TimeUnit.SECONDS), "Shell should exit immediately on SIGTERM");
-            assertThat(sbx.trace(), containsString("CALL:rm:--force mock-sbx-sigterm"));
+            assertThat(sbx.trace(), containsString("CALL:rm:--force mock-sbx-sigterm-"));
         } finally {
             process.destroyForcibly();
         }

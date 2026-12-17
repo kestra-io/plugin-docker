@@ -6,6 +6,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
+import static io.kestra.plugin.docker.ShellQuote.quote;
+
 final class SandboxScript {
     private static final String SECRET_ENV_PREFIX = "__KESTRA_SBX_SECRET_";
 
@@ -20,11 +22,17 @@ final class SandboxScript {
         if (!spec.keepSandbox()) {
             appendCleanupTrap(script, name, secrets.keySet());
         }
+        appendNameOutput(script, spec.sandboxName());
         var secretEnv = appendSecrets(script, name, secrets);
         appendWorkspace(script, spec.workspaceSubpath());
         appendCreate(script, name, spec);
         appendExec(script, name, spec.command());
         return new Result(script.toString(), Map.copyOf(secretEnv));
+    }
+
+    private static void appendNameOutput(StringBuilder script, String sandboxName) {
+        var output = "::{\"outputs\":{\"sandboxName\":\"" + sandboxName + "\"}}::";
+        script.append("printf '%s\\n' ").append(quote(output)).append("\n");
     }
 
     // TERM and INT exit so that the EXIT trap always runs the cleanup.
@@ -91,10 +99,6 @@ final class SandboxScript {
             script.append(" ").append(quote(argument));
         }
         script.append(" &\nchild=$!\nwait \"$child\"\n");
-    }
-
-    private static String quote(String argument) {
-        return "'" + argument.replace("'", "'\\''") + "'";
     }
 
     record Spec(
